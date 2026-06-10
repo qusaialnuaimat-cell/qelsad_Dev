@@ -1,0 +1,276 @@
+# =============================================================================
+# QlSAD — Docker Compose (Development)
+# =============================================================================
+# Starts all required services for local development.
+# Infrastructure: PostgreSQL + pgvector, Redis, MinIO (Azure Blob emulator)
+# Application:    FastAPI backend, Streamlit frontend, Celery worker + beat
+#
+# Usage:
+#   docker compose up -d               # start everything
+#   docker compose up api worker       # start only specific services
+#   docker compose logs -f api         # tail API logs
+#   docker compose down -v             # stop and remove volumes
+#
+# Then access:
+#   API docs:    http://localhost:8000/docs
+#   Streamlit:   http://localhost:8501
+#   MinIO UI:    http://localhost:9001  (user: qlsad / pass: qlsad_secret)
+#   Flower:      http://localhost:5555
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Named volumes
+# ---------------------------------------------------------------------------
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  celery_beat_schedule:
+
+# ---------------------------------------------------------------------------
+# Networks
+# ---------------------------------------------------------------------------
+networks:
+  qlsad_net:
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# Service definitions
+# ---------------------------------------------------------------------------
+services:
+
+  # --------------------------------------------------------------------------
+  # PostgreSQL 15 with pgvector extension
+  # --------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg15
+    container_name: qlsad_postgres
+    restart: unless-stopped
+    # Read DB_PASSWORD from .env so it matches what all other services use
+    env_file:
+      - .env
+    environment:
+      # Override with explicit POSTGRES_* variables that PostgreSQL expects.
+      # These reference the same DB_* values from .env via variable substitution.
+      POSTGRES_DB: ${DB_NAME:-qlsad}
+      POSTGRES_USER: ${DB_USER:-qlsad_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/setup_pgvector.sql:/docker-entrypoint-initdb.d/01_pgvector.sql:ro
+    ports:
+      - "5432:5432"
+    networks:
+      - qlsad_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-qlsad_user} -d ${DB_NAME:-qlsad}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # --------------------------------------------------------------------------
+  # Redis 7 (Celery broker + result backend + application cache)
+  # --------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: qlsad_redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+      --appendfsync everysec
+      --save 60 1000
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - qlsad_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # --------------------------------------------------------------------------
+  # MinIO — Azure Blob Storage local emulator
+  # --------------------------------------------------------------------------
+  minio:
+    image: minio/minio:latest
+    container_name: qlsad_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: qlsad
+      MINIO_ROOT_PASSWORD: qlsad_secret
+      MINIO_VOLUMES: /data
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - qlsad_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # --------------------------------------------------------------------------
+  # Alembic migrations runner (one-shot, exits after completing)
+  # --------------------------------------------------------------------------
+  migrate:
+    build:
+      context: .
+      target: runtime-base
+    container_name: qlsad_migrate
+    restart: on-failure
+    command: ["/venv/bin/alembic", "upgrade", "head"]
+    env_file:
+      - .env
+    environment:
+      # Override DB_HOST to use Docker service name, not 'localhost'
+      DB_HOST: postgres
+      DB_PORT: "5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - qlsad_net
+
+  # --------------------------------------------------------------------------
+  # FastAPI backend
+  # --------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      target: api
+    container_name: qlsad_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - qlsad_net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    volumes:
+      - ./:/app:ro   # read-only hot-reload in dev
+    command: >
+      uvicorn backend.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level info
+
+  # --------------------------------------------------------------------------
+  # Streamlit frontend
+  # --------------------------------------------------------------------------
+  frontend:
+    build:
+      context: .
+      target: frontend
+    container_name: qlsad_frontend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      API_HOST: api
+      API_PORT: 8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - qlsad_net
+    volumes:
+      - ./:/app:ro
+
+  # --------------------------------------------------------------------------
+  # Celery worker — all queues
+  # --------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      target: celery
+    container_name: qlsad_worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_HOST: postgres
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - qlsad_net
+    volumes:
+      - ./:/app:ro
+
+  # --------------------------------------------------------------------------
+  # Celery Beat — periodic task scheduler
+  # --------------------------------------------------------------------------
+  beat:
+    build:
+      context: .
+      target: beat
+    container_name: qlsad_beat
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - qlsad_net
+    volumes:
+      - celery_beat_schedule:/app/celery_beat
+
+  # --------------------------------------------------------------------------
+  # Flower — Celery monitoring UI
+  # --------------------------------------------------------------------------
+  flower:
+    image: mher/flower:2.0
+    container_name: qlsad_flower
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      FLOWER_PORT: 5555
+      FLOWER_BASIC_AUTH: admin:qlsad_flower_password
+    ports:
+      - "5555:5555"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - qlsad_net

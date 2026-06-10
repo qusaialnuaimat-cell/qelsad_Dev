@@ -1,0 +1,295 @@
+# =============================================================================
+# QlSAD — Continuous Deployment to Azure
+# =============================================================================
+# Triggered on:
+#   - Push to main branch (auto-deploy to production)
+#   - Push to develop branch (auto-deploy to staging)
+#   - Manual workflow_dispatch with environment selector
+#
+# Steps:
+#   1. Build and push Docker images to Azure Container Registry (ACR)
+#   2. Run database migrations
+#   3. Deploy API to Azure Container Apps
+#   4. Deploy Celery worker to Azure Container Apps
+#   5. Deploy Streamlit frontend to Azure Container Apps
+#   6. Run smoke tests against the deployed environment
+#   7. Notify deployment status
+#
+# Required GitHub Secrets:
+#   AZURE_CREDENTIALS          — Service principal JSON from `az ad sp create-for-rbac`
+#   ACR_LOGIN_SERVER           — e.g. qlsadregistry.azurecr.io
+#   ACR_USERNAME               — ACR admin username
+#   ACR_PASSWORD               — ACR admin password
+#   AZURE_RESOURCE_GROUP       — Azure resource group name
+#   AZURE_CONTAINER_APP_ENV    — Container Apps environment name
+#   DB_CONNECTION_STRING       — PostgreSQL production connection string
+#   REDIS_URL_PROD             — Production Redis URL
+#   AZURE_OPENAI_ENDPOINT_PROD — Production Azure OpenAI endpoint
+#   AZURE_OPENAI_KEY_PROD      — Production Azure OpenAI API key
+# =============================================================================
+
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main      # → production
+      - develop   # → staging
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: staging
+        type: choice
+        options: [staging, production]
+      image_tag:
+        description: "Docker image tag to deploy (defaults to git SHA)"
+        required: false
+
+env:
+  PYTHON_VERSION: "3.11"
+  ACR_LOGIN_SERVER: ${{ secrets.ACR_LOGIN_SERVER }}
+
+# Only one deployment per environment at a time
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  # ---------------------------------------------------------------------------
+  # Determine deployment environment and image tag
+  # ---------------------------------------------------------------------------
+  setup:
+    name: Setup Deployment Context
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.ctx.outputs.environment }}
+      image_tag: ${{ steps.ctx.outputs.image_tag }}
+      app_suffix: ${{ steps.ctx.outputs.app_suffix }}
+
+    steps:
+      - id: ctx
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV="${{ github.event.inputs.environment }}"
+            TAG="${{ github.event.inputs.image_tag || github.sha }}"
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            ENV="production"
+            TAG="${{ github.sha }}"
+          else
+            ENV="staging"
+            TAG="${{ github.sha }}"
+          fi
+          SUFFIX=$([ "$ENV" = "production" ] && echo "prod" || echo "stg")
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+          echo "image_tag=$TAG" >> $GITHUB_OUTPUT
+          echo "app_suffix=$SUFFIX" >> $GITHUB_OUTPUT
+          echo "Deploying to $ENV with tag $TAG"
+
+  # ---------------------------------------------------------------------------
+  # Build and push Docker images to ACR
+  # ---------------------------------------------------------------------------
+  build-push:
+    name: Build & Push Images
+    runs-on: ubuntu-latest
+    needs: setup
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Azure Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.ACR_LOGIN_SERVER }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: api
+          push: true
+          cache-from: type=registry,ref=${{ env.ACR_LOGIN_SERVER }}/qlsad-api:cache
+          cache-to: type=registry,ref=${{ env.ACR_LOGIN_SERVER }}/qlsad-api:cache,mode=max
+          tags: |
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-api:${{ needs.setup.outputs.image_tag }}
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-api:latest-${{ needs.setup.outputs.app_suffix }}
+
+      - name: Build and push Worker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: celery
+          push: true
+          cache-from: type=registry,ref=${{ env.ACR_LOGIN_SERVER }}/qlsad-worker:cache
+          cache-to: type=registry,ref=${{ env.ACR_LOGIN_SERVER }}/qlsad-worker:cache,mode=max
+          tags: |
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-worker:${{ needs.setup.outputs.image_tag }}
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-worker:latest-${{ needs.setup.outputs.app_suffix }}
+
+      - name: Build and push Frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          target: frontend
+          push: true
+          tags: |
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-frontend:${{ needs.setup.outputs.image_tag }}
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-frontend:latest-${{ needs.setup.outputs.app_suffix }}
+
+  # ---------------------------------------------------------------------------
+  # Run database migrations
+  # ---------------------------------------------------------------------------
+  migrate:
+    name: Database Migrations
+    runs-on: ubuntu-latest
+    needs: [setup, build-push]
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt --quiet
+
+      - name: Run Alembic migrations
+        env:
+          DATABASE_URL: ${{ secrets.DB_CONNECTION_STRING }}
+        run: alembic upgrade head
+
+  # ---------------------------------------------------------------------------
+  # Deploy to Azure Container Apps
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Azure (${{ needs.setup.outputs.environment }})
+    runs-on: ubuntu-latest
+    needs: [setup, build-push, migrate]
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Deploy API Container App
+        uses: azure/container-apps-deploy-action@v1
+        with:
+          appSourcePath: ${{ github.workspace }}
+          acrName: ${{ env.ACR_LOGIN_SERVER }}
+          acrUsername: ${{ secrets.ACR_USERNAME }}
+          acrPassword: ${{ secrets.ACR_PASSWORD }}
+          containerAppName: qlsad-api-${{ needs.setup.outputs.app_suffix }}
+          resourceGroup: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          imageToDeploy: >-
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-api:${{ needs.setup.outputs.image_tag }}
+          environmentVariables: >-
+            APP_ENV=${{ needs.setup.outputs.environment }}
+            LOG_FORMAT=json
+            REDIS_URL=secretref:redis-url
+            AZURE_OPENAI_ENDPOINT=secretref:openai-endpoint
+            AZURE_OPENAI_API_KEY=secretref:openai-key
+          targetPort: 8000
+          ingress: external
+
+      - name: Deploy Celery Worker Container App
+        uses: azure/container-apps-deploy-action@v1
+        with:
+          appSourcePath: ${{ github.workspace }}
+          acrName: ${{ env.ACR_LOGIN_SERVER }}
+          acrUsername: ${{ secrets.ACR_USERNAME }}
+          acrPassword: ${{ secrets.ACR_PASSWORD }}
+          containerAppName: qlsad-worker-${{ needs.setup.outputs.app_suffix }}
+          resourceGroup: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          imageToDeploy: >-
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-worker:${{ needs.setup.outputs.image_tag }}
+          environmentVariables: >-
+            APP_ENV=${{ needs.setup.outputs.environment }}
+            LOG_FORMAT=json
+            REDIS_URL=secretref:redis-url
+          ingress: disabled
+
+      - name: Deploy Streamlit Frontend Container App
+        uses: azure/container-apps-deploy-action@v1
+        with:
+          appSourcePath: ${{ github.workspace }}
+          acrName: ${{ env.ACR_LOGIN_SERVER }}
+          acrUsername: ${{ secrets.ACR_USERNAME }}
+          acrPassword: ${{ secrets.ACR_PASSWORD }}
+          containerAppName: qlsad-frontend-${{ needs.setup.outputs.app_suffix }}
+          resourceGroup: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          imageToDeploy: >-
+            ${{ env.ACR_LOGIN_SERVER }}/qlsad-frontend:${{ needs.setup.outputs.image_tag }}
+          targetPort: 8501
+          ingress: external
+
+  # ---------------------------------------------------------------------------
+  # Smoke tests against deployed environment
+  # ---------------------------------------------------------------------------
+  smoke-test:
+    name: Smoke Tests
+    runs-on: ubuntu-latest
+    needs: [setup, deploy]
+    environment: ${{ needs.setup.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install httpx
+        run: pip install httpx
+
+      - name: Run smoke tests
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL }}
+        run: |
+          python - <<'EOF'
+          import httpx, sys, time
+
+          base = "${{ vars.API_BASE_URL }}"
+          if not base:
+              print("API_BASE_URL not set — skipping smoke tests")
+              sys.exit(0)
+
+          print(f"Running smoke tests against {base}")
+          client = httpx.Client(timeout=30)
+
+          # Health check
+          r = client.get(f"{base}/api/v1/health")
+          assert r.status_code == 200, f"Health check failed: {r.status_code}"
+          data = r.json()
+          assert data["status"] == "ok", f"Health status not ok: {data}"
+          print(f"✅ Health: {data['status']} (v{data['version']})")
+
+          # Readiness check
+          r2 = client.get(f"{base}/api/v1/readiness")
+          assert r2.status_code == 200
+          print(f"✅ Readiness: {r2.json()['status']}")
+
+          # API docs available (only in non-production)
+          if "${{ needs.setup.outputs.environment }}" == "staging":
+              r3 = client.get(f"{base}/docs")
+              assert r3.status_code == 200
+              print("✅ Docs endpoint accessible")
+
+          print("✅ All smoke tests passed")
+          EOF

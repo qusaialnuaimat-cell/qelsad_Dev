@@ -1,0 +1,189 @@
+# =============================================================================
+# QlSAD — Docker Compose Production Override
+# =============================================================================
+# Use with base compose file:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# Differences from development:
+#   - No source volume mounts (immutable image)
+#   - No hot-reload — uvicorn runs with multiple workers
+#   - Resource limits applied to all containers
+#   - No Flower (use Azure Monitor instead)
+#   - MinIO removed (use Azure Blob Storage)
+#   - PostgreSQL points to Azure Database for PostgreSQL Flexible Server
+#   - All secrets from environment variables / Azure Key Vault
+# =============================================================================
+
+version: "3.9"
+
+services:
+
+  # Production PostgreSQL is Azure-managed — remove local container
+  postgres:
+    deploy:
+      replicas: 0
+
+  # MinIO replaced by Azure Blob Storage
+  minio:
+    deploy:
+      replicas: 0
+
+  # Flower not needed in production — use Azure Monitor
+  flower:
+    deploy:
+      replicas: 0
+
+  # --------------------------------------------------------------------------
+  # FastAPI API — production configuration
+  # --------------------------------------------------------------------------
+  api:
+    image: ${REGISTRY}/qlsad-api:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      target: api
+    restart: always
+    volumes: []   # no source mount in production
+    command: >
+      uvicorn backend.main:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 4
+      --loop uvloop
+      --http httptools
+      --proxy-headers
+      --forwarded-allow-ips *
+      --log-level warning
+      --access-log
+    environment:
+      APP_ENV: production
+      LOG_FORMAT: json
+      LOG_LEVEL: INFO
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+      restart_policy:
+        condition: on-failure
+        max_attempts: 5
+        delay: 10s
+      update_config:
+        parallelism: 1
+        delay: 30s
+        order: start-first
+        failure_action: rollback
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # --------------------------------------------------------------------------
+  # Streamlit frontend — production
+  # --------------------------------------------------------------------------
+  frontend:
+    image: ${REGISTRY}/qlsad-frontend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      target: frontend
+    restart: always
+    volumes: []
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  # --------------------------------------------------------------------------
+  # Celery worker — production (split into specialised workers)
+  # --------------------------------------------------------------------------
+  worker:
+    image: ${REGISTRY}/qlsad-worker:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      target: celery
+    restart: always
+    volumes: []
+    command: >
+      celery -A backend.workers.celery_app worker
+      -Q qlsad.critical,qlsad.high,qlsad.default
+      --loglevel=info
+      --concurrency=4
+      --max-tasks-per-child=100
+      --max-memory-per-child=512000
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+  worker_bulk:
+    image: ${REGISTRY}/qlsad-worker:${IMAGE_TAG:-latest}
+    restart: always
+    volumes: []
+    command: >
+      celery -A backend.workers.celery_app worker
+      -Q qlsad.bulk,qlsad.rag
+      --loglevel=info
+      --concurrency=2
+      --max-tasks-per-child=20
+      --max-memory-per-child=2048000
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - qlsad_net
+    env_file:
+      - .env.prod
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "4.0"
+          memory: 8G
+
+  # --------------------------------------------------------------------------
+  # Celery Beat — production
+  # --------------------------------------------------------------------------
+  beat:
+    image: ${REGISTRY}/qlsad-worker:${IMAGE_TAG:-latest}
+    restart: always
+    volumes: []
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+
+  # --------------------------------------------------------------------------
+  # Redis — production with persistence
+  # --------------------------------------------------------------------------
+  redis:
+    command: >
+      redis-server
+      --maxmemory 1gb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+      --appendfsync everysec
+      --save 300 1
+      --requirepass ${REDIS_PASSWORD}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  # --------------------------------------------------------------------------
+  # Migrations runner — production
+  # --------------------------------------------------------------------------
+  migrate:
+    image: ${REGISTRY}/qlsad-api:${IMAGE_TAG:-latest}
+    volumes: []
